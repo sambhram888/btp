@@ -1,0 +1,1015 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Bulk Import - Product Sentiment Dashboard</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            padding: 20px;
+        }
+
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+        }
+
+        .header {
+            background: white;
+            padding: 30px;
+            border-radius: 10px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+            margin-bottom: 20px;
+        }
+
+        .header h1 {
+            color: #333;
+            margin-bottom: 10px;
+        }
+
+        .test-section {
+            background: white;
+            padding: 25px;
+            border-radius: 10px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+            margin-bottom: 20px;
+        }
+
+        .test-section h2 {
+            color: #333;
+            margin-bottom: 15px;
+        }
+
+        .btn {
+            padding: 12px 24px;
+            background: #667eea;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 16px;
+            font-weight: 600;
+            transition: background 0.3s;
+            margin-right: 10px;
+            margin-bottom: 10px;
+        }
+
+        .btn:hover {
+            background: #5568d3;
+        }
+
+        .btn:disabled {
+            background: #ccc;
+            cursor: not-allowed;
+        }
+
+        /* Drag and Drop Area */
+        .drop-zone {
+            border: 3px dashed #667eea;
+            border-radius: 10px;
+            padding: 40px;
+            text-align: center;
+            background: #f8f9fa;
+            transition: all 0.3s;
+            cursor: pointer;
+            margin-bottom: 20px;
+        }
+
+        .drop-zone:hover {
+            background: #e9ecef;
+            border-color: #5568d3;
+        }
+
+        .drop-zone.dragover {
+            background: #e3f2fd;
+            border-color: #2196f3;
+            border-style: solid;
+        }
+
+        .drop-zone-icon {
+            font-size: 48px;
+            margin-bottom: 15px;
+            color: #667eea;
+        }
+
+        .drop-zone-text {
+            font-size: 18px;
+            color: #333;
+            margin-bottom: 10px;
+        }
+
+        .drop-zone-hint {
+            font-size: 14px;
+            color: #666;
+        }
+
+        .file-input {
+            display: none;
+        }
+
+        .file-info {
+            background: #e3f2fd;
+            padding: 15px;
+            border-radius: 5px;
+            margin-top: 15px;
+            display: none;
+        }
+
+        .file-info.show {
+            display: block;
+        }
+
+        .file-info-name {
+            font-weight: 600;
+            color: #333;
+            margin-bottom: 5px;
+        }
+
+        .file-info-size {
+            font-size: 14px;
+            color: #666;
+        }
+
+        .product-card {
+            background: #f8f9fa;
+            border: 2px solid #e9ecef;
+            border-radius: 10px;
+            padding: 20px;
+            margin-bottom: 20px;
+        }
+
+        .product-card h3 {
+            color: #333;
+            margin-bottom: 15px;
+            font-size: 24px;
+        }
+
+        .stats-row {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+            gap: 15px;
+            margin-bottom: 20px;
+        }
+
+        .stat-item {
+            background: white;
+            padding: 15px;
+            border-radius: 8px;
+            text-align: center;
+        }
+
+        .stat-item .label {
+            font-size: 12px;
+            color: #666;
+            margin-bottom: 5px;
+        }
+
+        .stat-item .value {
+            font-size: 24px;
+            font-weight: bold;
+            color: #333;
+        }
+
+        .stat-item.positive .value { color: #28a745; }
+        .stat-item.negative .value { color: #dc3545; }
+        .stat-item.neutral .value { color: #17a2b8; }
+
+        .comments-section {
+            margin-top: 20px;
+        }
+
+        .comments-section h4 {
+            color: #333;
+            margin-bottom: 10px;
+            padding-bottom: 5px;
+            border-bottom: 2px solid #e9ecef;
+        }
+
+        .comment-item {
+            background: white;
+            padding: 15px;
+            border-radius: 8px;
+            margin-bottom: 10px;
+            border-left: 4px solid #667eea;
+        }
+
+        .comment-item.positive { border-left-color: #28a745; }
+        .comment-item.negative { border-left-color: #dc3545; }
+        .comment-item.neutral { border-left-color: #17a2b8; }
+
+        .comment-text {
+            color: #333;
+            margin-bottom: 8px;
+            line-height: 1.5;
+        }
+
+        .comment-meta {
+            display: flex;
+            gap: 15px;
+            font-size: 12px;
+            color: #666;
+        }
+
+        .comment-meta span {
+            display: flex;
+            align-items: center;
+        }
+
+        .loading {
+            text-align: center;
+            padding: 40px;
+            color: #666;
+        }
+
+        .error {
+            background: #fee;
+            color: #c33;
+            padding: 15px;
+            border-radius: 5px;
+            margin: 20px 0;
+            border-left: 4px solid #c33;
+        }
+
+        .success {
+            background: #efe;
+            color: #3c3;
+            padding: 15px;
+            border-radius: 5px;
+            margin: 20px 0;
+            border-left: 4px solid #3c3;
+        }
+
+        .json-output {
+            background: #f8f9fa;
+            border: 1px solid #e9ecef;
+            border-radius: 5px;
+            padding: 15px;
+            font-family: 'Courier New', monospace;
+            font-size: 12px;
+            max-height: 400px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            word-wrap: break-word;
+        }
+
+        .status-indicator {
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            margin-right: 8px;
+        }
+
+        .status-indicator.online {
+            background: #28a745;
+        }
+
+        .status-indicator.offline {
+            background: #dc3545;
+        }
+
+        .keywords-section {
+            margin-top: 15px;
+            padding: 15px;
+            background: white;
+            border-radius: 8px;
+        }
+
+        .keywords-section h4 {
+            color: #333;
+            margin-bottom: 10px;
+            font-size: 16px;
+        }
+
+        .keyword-tags {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 10px;
+        }
+
+        .keyword-tag {
+            background: #e3f2fd;
+            color: #1976d2;
+            padding: 5px 12px;
+            border-radius: 20px;
+            font-size: 13px;
+            font-weight: 500;
+        }
+
+        .keyword-tag.positive {
+            background: #e8f5e9;
+            color: #2e7d32;
+        }
+
+        .keyword-tag.negative {
+            background: #ffebee;
+            color: #c62828;
+        }
+
+        .keyword-tag.neutral {
+            background: #e0f2f1;
+            color: #00695c;
+        }
+
+        .comparison-section {
+            background: white;
+            padding: 25px;
+            border-radius: 10px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+            margin-bottom: 20px;
+        }
+
+        .comparison-controls {
+            display: flex;
+            gap: 15px;
+            margin-bottom: 20px;
+            flex-wrap: wrap;
+        }
+
+        .comparison-select {
+            flex: 1;
+            min-width: 200px;
+            padding: 10px;
+            border: 2px solid #e9ecef;
+            border-radius: 5px;
+            font-size: 14px;
+        }
+
+        .comparison-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+        }
+
+        .comparison-card {
+            border: 2px solid #e9ecef;
+            border-radius: 8px;
+            padding: 20px;
+        }
+
+        .comparison-metrics {
+            margin-top: 20px;
+            padding: 15px;
+            background: #f8f9fa;
+            border-radius: 8px;
+        }
+
+        .metric-row {
+            display: flex;
+            justify-content: space-between;
+            padding: 8px 0;
+            border-bottom: 1px solid #e9ecef;
+        }
+
+        .metric-row:last-child {
+            border-bottom: none;
+        }
+
+        .metric-label {
+            font-weight: 600;
+            color: #333;
+        }
+
+        .metric-value {
+            color: #666;
+        }
+
+        .metric-value.positive {
+            color: #28a745;
+        }
+
+        .metric-value.negative {
+            color: #dc3545;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>📊 Bulk Import - Product Sentiment Dashboard</h1>
+            <p>
+                <span class="status-indicator" id="statusIndicator"></span>
+                <span id="statusText">Checking service status...</span>
+            </p>
+        </div>
+
+        <div class="test-section">
+            <h2>Upload Reviews File</h2>
+            <p style="margin-bottom: 15px; color: #666;">
+                Drag and drop your Amazon dataset format JSON file here, or click to browse.
+            </p>
+            
+            <div class="drop-zone" id="dropZone">
+                <div class="drop-zone-icon">📁</div>
+                <div class="drop-zone-text">Drag & Drop your JSON file here</div>
+                <div class="drop-zone-hint">or click to browse</div>
+                <input type="file" id="fileInput" class="file-input" accept=".json,application/json">
+            </div>
+
+            <div class="file-info" id="fileInfo">
+                <div class="file-info-name" id="fileName"></div>
+                <div class="file-info-size" id="fileSize"></div>
+            </div>
+
+            <button class="btn" onclick="processFile()" id="processBtn" disabled>Process Reviews</button>
+            <button class="btn" onclick="clearResults()">Clear Results</button>
+            <div id="testStatus"></div>
+        </div>
+
+        <div id="resultsContainer" style="display: none;">
+            <div class="test-section">
+                <h2>Results Summary</h2>
+                <div id="summaryStats"></div>
+            </div>
+
+            <div id="productsContainer"></div>
+
+            <div class="comparison-section" id="comparisonSection" style="display: none;">
+                <h2>Product Comparison</h2>
+                <div class="comparison-controls">
+                    <select id="compareProduct1" class="comparison-select">
+                        <option value="">Select Product 1</option>
+                    </select>
+                    <select id="compareProduct2" class="comparison-select">
+                        <option value="">Select Product 2</option>
+                    </select>
+                    <button class="btn" onclick="compareProducts()">Compare Products</button>
+                </div>
+                <div id="comparisonResults"></div>
+            </div>
+
+            <div class="test-section">
+                <h2>Raw JSON Response</h2>
+                <div id="jsonOutput" class="json-output"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const API_BASE_URL = 'http://localhost:8000';
+        let selectedFile = null;
+        let fileData = null;
+        let currentResults = null;
+
+        // Check service status on load
+        window.addEventListener('DOMContentLoaded', () => {
+            checkServiceStatus();
+            setupDragAndDrop();
+        });
+
+        async function checkServiceStatus() {
+            try {
+                const response = await fetch(`${API_BASE_URL}/health`);
+                if (response.ok) {
+                    document.getElementById('statusIndicator').classList.add('online');
+                    document.getElementById('statusIndicator').classList.remove('offline');
+                    document.getElementById('statusText').textContent = 'Service is online';
+                } else {
+                    throw new Error('Service not available');
+                }
+            } catch (error) {
+                document.getElementById('statusIndicator').classList.add('offline');
+                document.getElementById('statusIndicator').classList.remove('online');
+                document.getElementById('statusText').textContent = 'Service is offline - Make sure the service is running on port 8000';
+            }
+        }
+
+        function setupDragAndDrop() {
+            const dropZone = document.getElementById('dropZone');
+            const fileInput = document.getElementById('fileInput');
+
+            // Click to browse
+            dropZone.addEventListener('click', () => {
+                fileInput.click();
+            });
+
+            // File input change
+            fileInput.addEventListener('change', (e) => {
+                handleFile(e.target.files[0]);
+            });
+
+            // Drag and drop events
+            dropZone.addEventListener('dragover', (e) => {
+                e.preventDefault();
+                dropZone.classList.add('dragover');
+            });
+
+            dropZone.addEventListener('dragleave', () => {
+                dropZone.classList.remove('dragover');
+            });
+
+            dropZone.addEventListener('drop', (e) => {
+                e.preventDefault();
+                dropZone.classList.remove('dragover');
+                
+                const file = e.dataTransfer.files[0];
+                if (file) {
+                    handleFile(file);
+                }
+            });
+        }
+
+        function handleFile(file) {
+            if (!file) return;
+
+            // Check if it's a JSON file
+            if (!file.name.toLowerCase().endsWith('.json')) {
+                showError('Please upload a JSON file (.json)');
+                return;
+            }
+
+            selectedFile = file;
+            
+            // Display file info
+            document.getElementById('fileName').textContent = `File: ${file.name}`;
+            document.getElementById('fileSize').textContent = `Size: ${formatFileSize(file.size)}`;
+            document.getElementById('fileInfo').classList.add('show');
+            document.getElementById('processBtn').disabled = false;
+
+            // Read file
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                try {
+                    const jsonData = JSON.parse(e.target.result);
+                    
+                    // Validate format - should have 'reviews' array
+                    if (!jsonData.reviews || !Array.isArray(jsonData.reviews)) {
+                        showError('Invalid file format. Expected JSON with a "reviews" array.');
+                        document.getElementById('processBtn').disabled = true;
+                        return;
+                    }
+
+                    if (jsonData.reviews.length === 0) {
+                        showError('The reviews array is empty.');
+                        document.getElementById('processBtn').disabled = true;
+                        return;
+                    }
+
+                    fileData = jsonData;
+                    showSuccess(`File loaded successfully. Found ${jsonData.reviews.length} reviews.`);
+                } catch (error) {
+                    showError(`Error parsing JSON file: ${error.message}`);
+                    document.getElementById('processBtn').disabled = true;
+                }
+            };
+
+            reader.onerror = () => {
+                showError('Error reading file');
+                document.getElementById('processBtn').disabled = true;
+            };
+
+            reader.readAsText(file);
+        }
+
+        function formatFileSize(bytes) {
+            if (bytes === 0) return '0 Bytes';
+            const k = 1024;
+            const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+            const i = Math.floor(Math.log(bytes) / Math.log(k));
+            return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
+        }
+
+        async function processFile() {
+            if (!fileData) {
+                showError('No file data to process');
+                return;
+            }
+
+            const processBtn = document.getElementById('processBtn');
+            const statusDiv = document.getElementById('testStatus');
+            const resultsContainer = document.getElementById('resultsContainer');
+            
+            processBtn.disabled = true;
+            statusDiv.innerHTML = '<div class="loading">Processing reviews...</div>';
+            resultsContainer.style.display = 'none';
+
+            // Prepare request data
+            const requestData = {
+                ...fileData,
+                group_by_product: fileData.group_by_product !== undefined ? fileData.group_by_product : true,
+                include_top_comments: fileData.include_top_comments !== undefined ? fileData.include_top_comments : true,
+                top_comments_per_category: fileData.top_comments_per_category || 10
+            };
+
+            try {
+                const response = await fetch(`${API_BASE_URL}/analyze/bulk-import`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify(requestData)
+                });
+
+                if (!response.ok) {
+                    const errorText = await response.text();
+                    throw new Error(`HTTP ${response.status}: ${errorText}`);
+                }
+
+                const result = await response.json();
+                
+                // Display success message
+                statusDiv.innerHTML = `<div class="success">
+                    ✅ Successfully processed ${result.processed_reviews} reviews in ${result.processing_time_seconds.toFixed(2)} seconds
+                </div>`;
+
+                // Store results for comparison
+                currentResults = result;
+                
+                // Display results
+                displayResults(result);
+                
+                processBtn.disabled = false;
+            } catch (error) {
+                statusDiv.innerHTML = `<div class="error">
+                    ❌ Error: ${error.message}<br>
+                    Make sure the service is running on ${API_BASE_URL}
+                </div>`;
+                processBtn.disabled = false;
+            }
+        }
+
+        function displayResults(result) {
+            const resultsContainer = document.getElementById('resultsContainer');
+            const summaryStats = document.getElementById('summaryStats');
+            const productsContainer = document.getElementById('productsContainer');
+            const jsonOutput = document.getElementById('jsonOutput');
+
+            // Display summary
+            summaryStats.innerHTML = `
+                <div class="stats-row">
+                    <div class="stat-item">
+                        <div class="label">Total Reviews</div>
+                        <div class="value">${result.total_reviews}</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="label">Processed</div>
+                        <div class="value">${result.processed_reviews}</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="label">Products</div>
+                        <div class="value">${Object.keys(result.products).length}</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="label">Processing Time</div>
+                        <div class="value">${result.processing_time_seconds.toFixed(2)}s</div>
+                    </div>
+                </div>
+            `;
+
+            // Display products
+            productsContainer.innerHTML = '';
+            for (const [productId, productData] of Object.entries(result.products)) {
+                const productCard = document.createElement('div');
+                productCard.className = 'product-card';
+                
+                productCard.innerHTML = `
+                    <h3>Product: ${productId}</h3>
+                    <div class="stats-row">
+                        <div class="stat-item">
+                            <div class="label">Total Reviews</div>
+                            <div class="value">${productData.total_reviews}</div>
+                        </div>
+                        <div class="stat-item positive">
+                            <div class="label">Positive</div>
+                            <div class="value">${productData.positive_count} (${productData.positive_percentage.toFixed(1)}%)</div>
+                        </div>
+                        <div class="stat-item negative">
+                            <div class="label">Negative</div>
+                            <div class="value">${productData.negative_count} (${productData.negative_percentage.toFixed(1)}%)</div>
+                        </div>
+                        <div class="stat-item neutral">
+                            <div class="label">Neutral</div>
+                            <div class="value">${productData.neutral_count} (${productData.neutral_percentage.toFixed(1)}%)</div>
+                        </div>
+                        <div class="stat-item">
+                            <div class="label">Avg Confidence</div>
+                            <div class="value">${productData.avg_confidence.toFixed(2)}</div>
+                        </div>
+                    </div>
+                    ${displayKeywords(productData)}
+                    ${displayTopComments(productData)}
+                `;
+                
+                productsContainer.appendChild(productCard);
+            }
+
+            // Display JSON
+            jsonOutput.textContent = JSON.stringify(result, null, 2);
+
+            // Populate comparison dropdowns
+            populateComparisonDropdowns(result.products);
+
+            // Show comparison section
+            document.getElementById('comparisonSection').style.display = 'block';
+
+            resultsContainer.style.display = 'block';
+        }
+
+        function displayKeywords(productData) {
+            let html = '<div class="keywords-section">';
+            
+            // Positive keywords
+            if (productData.positive_keywords && productData.positive_keywords.length > 0) {
+                html += '<h4>👍 Positive Keywords:</h4>';
+                html += '<div class="keyword-tags">';
+                productData.positive_keywords.forEach(keyword => {
+                    html += `<span class="keyword-tag positive">${escapeHtml(keyword)}</span>`;
+                });
+                html += '</div>';
+            }
+            
+            // Negative keywords
+            if (productData.negative_keywords && productData.negative_keywords.length > 0) {
+                html += '<h4>👎 Negative Keywords:</h4>';
+                html += '<div class="keyword-tags">';
+                productData.negative_keywords.forEach(keyword => {
+                    html += `<span class="keyword-tag negative">${escapeHtml(keyword)}</span>`;
+                });
+                html += '</div>';
+            }
+            
+            // Neutral keywords
+            if (productData.neutral_keywords && productData.neutral_keywords.length > 0) {
+                html += '<h4>😐 Neutral Keywords:</h4>';
+                html += '<div class="keyword-tags">';
+                productData.neutral_keywords.forEach(keyword => {
+                    html += `<span class="keyword-tag neutral">${escapeHtml(keyword)}</span>`;
+                });
+                html += '</div>';
+            }
+            
+            html += '</div>';
+            return html;
+        }
+
+        function populateComparisonDropdowns(products) {
+            const select1 = document.getElementById('compareProduct1');
+            const select2 = document.getElementById('compareProduct2');
+            
+            // Clear existing options (except first)
+            select1.innerHTML = '<option value="">Select Product 1</option>';
+            select2.innerHTML = '<option value="">Select Product 2</option>';
+            
+            // Add products
+            for (const productId of Object.keys(products)) {
+                const option1 = document.createElement('option');
+                option1.value = productId;
+                option1.textContent = productId;
+                select1.appendChild(option1);
+                
+                const option2 = document.createElement('option');
+                option2.value = productId;
+                option2.textContent = productId;
+                select2.appendChild(option2);
+            }
+        }
+
+        async function compareProducts() {
+            const product1Id = document.getElementById('compareProduct1').value;
+            const product2Id = document.getElementById('compareProduct2').value;
+            const comparisonResults = document.getElementById('comparisonResults');
+            
+            if (!product1Id || !product2Id) {
+                showError('Please select both products to compare');
+                return;
+            }
+            
+            if (product1Id === product2Id) {
+                showError('Please select two different products');
+                return;
+            }
+            
+            if (!currentResults || !currentResults.products) {
+                showError('No product data available. Please process reviews first.');
+                return;
+            }
+            
+            const product1 = currentResults.products[product1Id];
+            const product2 = currentResults.products[product2Id];
+            
+            if (!product1 || !product2) {
+                showError('One or both products not found');
+                return;
+            }
+            
+            try {
+                const response = await fetch(`${API_BASE_URL}/products/compare`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({
+                        product_1: product1,
+                        product_2: product2
+                    })
+                });
+                
+                if (!response.ok) {
+                    const errorText = await response.text();
+                    throw new Error(`HTTP ${response.status}: ${errorText}`);
+                }
+                
+                const comparison = await response.json();
+                displayComparison(comparison);
+            } catch (error) {
+                showError(`Error comparing products: ${error.message}`);
+            }
+        }
+
+        function displayComparison(comparison) {
+            const comparisonResults = document.getElementById('comparisonResults');
+            const comp = comparison.comparison;
+            
+            comparisonResults.innerHTML = `
+                <div class="comparison-grid">
+                    <div class="comparison-card">
+                        <h3>${comparison.product_1.product_id}</h3>
+                        <div class="stats-row">
+                            <div class="stat-item">
+                                <div class="label">Total Reviews</div>
+                                <div class="value">${comparison.product_1.total_reviews}</div>
+                            </div>
+                            <div class="stat-item positive">
+                                <div class="label">Positive</div>
+                                <div class="value">${comparison.product_1.positive_percentage.toFixed(1)}%</div>
+                            </div>
+                            <div class="stat-item negative">
+                                <div class="label">Negative</div>
+                                <div class="value">${comparison.product_1.negative_percentage.toFixed(1)}%</div>
+                            </div>
+                            <div class="stat-item">
+                                <div class="label">Confidence</div>
+                                <div class="value">${comparison.product_1.avg_confidence.toFixed(2)}</div>
+                            </div>
+                        </div>
+                        ${displayKeywords(comparison.product_1)}
+                    </div>
+                    <div class="comparison-card">
+                        <h3>${comparison.product_2.product_id}</h3>
+                        <div class="stats-row">
+                            <div class="stat-item">
+                                <div class="label">Total Reviews</div>
+                                <div class="value">${comparison.product_2.total_reviews}</div>
+                            </div>
+                            <div class="stat-item positive">
+                                <div class="label">Positive</div>
+                                <div class="value">${comparison.product_2.positive_percentage.toFixed(1)}%</div>
+                            </div>
+                            <div class="stat-item negative">
+                                <div class="label">Negative</div>
+                                <div class="value">${comparison.product_2.negative_percentage.toFixed(1)}%</div>
+                            </div>
+                            <div class="stat-item">
+                                <div class="label">Confidence</div>
+                                <div class="value">${comparison.product_2.avg_confidence.toFixed(2)}</div>
+                            </div>
+                        </div>
+                        ${displayKeywords(comparison.product_2)}
+                    </div>
+                </div>
+                <div class="comparison-metrics">
+                    <h3>Comparison Metrics</h3>
+                    <div class="metric-row">
+                        <span class="metric-label">Better Product:</span>
+                        <span class="metric-value">${comp.better_product}</span>
+                    </div>
+                    <div class="metric-row">
+                        <span class="metric-label">Positive % Difference:</span>
+                        <span class="metric-value ${comp.positive_percentage_diff >= 0 ? 'positive' : 'negative'}">
+                            ${comp.positive_percentage_diff >= 0 ? '+' : ''}${comp.positive_percentage_diff.toFixed(2)}%
+                        </span>
+                    </div>
+                    <div class="metric-row">
+                        <span class="metric-label">Negative % Difference:</span>
+                        <span class="metric-value ${comp.negative_percentage_diff >= 0 ? 'negative' : 'positive'}">
+                            ${comp.negative_percentage_diff >= 0 ? '+' : ''}${comp.negative_percentage_diff.toFixed(2)}%
+                        </span>
+                    </div>
+                    <div class="metric-row">
+                        <span class="metric-label">Confidence Difference:</span>
+                        <span class="metric-value ${comp.confidence_diff >= 0 ? 'positive' : 'negative'}">
+                            ${comp.confidence_diff >= 0 ? '+' : ''}${comp.confidence_diff.toFixed(3)}
+                        </span>
+                    </div>
+                    <div class="metric-row">
+                        <span class="metric-label">Total Reviews Difference:</span>
+                        <span class="metric-value">${comp.total_reviews_diff >= 0 ? '+' : ''}${comp.total_reviews_diff}</span>
+                    </div>
+                    ${comp.common_positive_keywords && comp.common_positive_keywords.length > 0 ? `
+                        <div class="metric-row">
+                            <span class="metric-label">Common Positive Keywords:</span>
+                            <span class="metric-value">${comp.common_positive_keywords.join(', ')}</span>
+                        </div>
+                    ` : ''}
+                    ${comp.common_negative_keywords && comp.common_negative_keywords.length > 0 ? `
+                        <div class="metric-row">
+                            <span class="metric-label">Common Negative Keywords:</span>
+                            <span class="metric-value">${comp.common_negative_keywords.join(', ')}</span>
+                        </div>
+                    ` : ''}
+                </div>
+            `;
+        }
+
+        function displayTopComments(productData) {
+            let html = '';
+
+            // Top Positive Comments
+            if (productData.top_positive_comments && productData.top_positive_comments.length > 0) {
+                html += '<div class="comments-section">';
+                html += '<h4>👍 Top Positive Comments (' + productData.top_positive_comments.length + ')</h4>';
+                productData.top_positive_comments.forEach((comment, index) => {
+                    html += `
+                        <div class="comment-item positive">
+                            <div class="comment-text">${escapeHtml(comment.text)}</div>
+                            <div class="comment-meta">
+                                <span>Rank: ${index + 1}</span>
+                                <span>Score: ${comment.ranking_score.toFixed(3)}</span>
+                                <span>Confidence: ${comment.confidence.toFixed(2)}</span>
+                            </div>
+                        </div>
+                    `;
+                });
+                html += '</div>';
+            }
+
+            // Top Negative Comments
+            if (productData.top_negative_comments && productData.top_negative_comments.length > 0) {
+                html += '<div class="comments-section">';
+                html += '<h4>👎 Top Negative Comments (' + productData.top_negative_comments.length + ')</h4>';
+                productData.top_negative_comments.forEach((comment, index) => {
+                    html += `
+                        <div class="comment-item negative">
+                            <div class="comment-text">${escapeHtml(comment.text)}</div>
+                            <div class="comment-meta">
+                                <span>Rank: ${index + 1}</span>
+                                <span>Score: ${comment.ranking_score.toFixed(3)}</span>
+                                <span>Confidence: ${comment.confidence.toFixed(2)}</span>
+                            </div>
+                        </div>
+                    `;
+                });
+                html += '</div>';
+            }
+
+            // Top Neutral Comments
+            if (productData.top_neutral_comments && productData.top_neutral_comments.length > 0) {
+                html += '<div class="comments-section">';
+                html += '<h4>😐 Top Neutral Comments (' + productData.top_neutral_comments.length + ')</h4>';
+                productData.top_neutral_comments.forEach((comment, index) => {
+                    html += `
+                        <div class="comment-item neutral">
+                            <div class="comment-text">${escapeHtml(comment.text)}</div>
+                            <div class="comment-meta">
+                                <span>Rank: ${index + 1}</span>
+                                <span>Score: ${comment.ranking_score.toFixed(3)}</span>
+                                <span>Confidence: ${comment.confidence.toFixed(2)}</span>
+                            </div>
+                        </div>
+                    `;
+                });
+                html += '</div>';
+            }
+
+            return html;
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        function showError(message) {
+            const statusDiv = document.getElementById('testStatus');
+            statusDiv.innerHTML = `<div class="error">❌ ${message}</div>`;
+        }
+
+        function showSuccess(message) {
+            const statusDiv = document.getElementById('testStatus');
+            statusDiv.innerHTML = `<div class="success">✅ ${message}</div>`;
+        }
+
+        function clearResults() {
+            document.getElementById('resultsContainer').style.display = 'none';
+            document.getElementById('testStatus').innerHTML = '';
+            document.getElementById('fileInfo').classList.remove('show');
+            document.getElementById('processBtn').disabled = true;
+            selectedFile = null;
+            fileData = null;
+            document.getElementById('fileInput').value = '';
+        }
+    </script>
+</body>
+</html>
+

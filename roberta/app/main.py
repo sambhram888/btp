@@ -1,0 +1,1086 @@
+"""
+FastAPI application for RoBERTa Sentiment Analysis Service
+
+This module provides REST API endpoints for:
+1. Single and batch sentiment analysis
+2. Aggregated sentiment data retrieval
+3. Service health and statistics
+"""
+
+import logging
+import re
+from collections import Counter
+from datetime import datetime, timedelta
+from typing import List, Dict, Any, Optional
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+import uvicorn
+
+from .sentiment_analyzer import get_analyzer, SentimentAnalyzer
+from .visualization_api import router as viz_router
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+# Pydantic models for request/response
+class TextAnalysisRequest(BaseModel):
+    """Request model for single text analysis."""
+    text: str = Field(..., description="Text to analyze for sentiment")
+    team: Optional[str] = Field(default=None, description="Team name for categorization")
+    product: Optional[str] = Field(default=None, description="Product name for categorization")
+    timestamp: Optional[str] = Field(default=None, description="Timestamp of the feedback")
+    metadata: Optional[Dict[str, Any]] = Field(default=None, description="Additional optional metadata")
+
+
+class FeedbackItem(BaseModel):
+    """Individual feedback item with team and product context."""
+    text: str = Field(..., description="Text to analyze for sentiment")
+    team: Optional[str] = Field(default=None, description="Team name for categorization")
+    product: Optional[str] = Field(default=None, description="Product name for categorization")
+    timestamp: Optional[str] = Field(default=None, description="Timestamp of the feedback")
+    metadata: Optional[Dict[str, Any]] = Field(default=None, description="Additional optional metadata")
+
+
+class AmazonReviewItem(BaseModel):
+    """Amazon dataset format review item."""
+    Id: Optional[str] = Field(default=None, description="Review ID")
+    ProductId: Optional[str] = Field(default=None, description="Product identifier (ASIN)")
+    UserId: Optional[str] = Field(default=None, description="User identifier")
+    ProfileName: Optional[str] = Field(default=None, description="Profile name")
+    HelpfulnessNumerator: Optional[int] = Field(default=None, description="Helpfulness numerator")
+    HelpfulnessDenominator: Optional[int] = Field(default=None, description="Helpfulness denominator")
+    Score: Optional[float] = Field(default=None, description="Rating score (1-5)")
+    Time: Optional[str] = Field(default=None, description="Review timestamp")
+    Summary: Optional[str] = Field(default=None, description="Review summary")
+    Text: str = Field(..., description="Review text (required)")
+
+
+class AmazonBatchRequest(BaseModel):
+    """Batch request in Amazon dataset format."""
+    reviews: List[AmazonReviewItem] = Field(..., description="List of Amazon format reviews")
+
+
+class BulkImportRequest(BaseModel):
+    """Bulk import request for Amazon format reviews."""
+    reviews: List[AmazonReviewItem] = Field(..., description="List of Amazon format reviews to import")
+    group_by_product: bool = Field(default=True, description="Group results by product")
+    include_top_comments: bool = Field(default=True, description="Include top comments per category")
+    top_comments_per_category: int = Field(default=10, description="Number of top comments per category")
+
+
+class ProductSentimentSummary(BaseModel):
+    """Sentiment summary for a product."""
+    product_id: str
+    total_reviews: int
+    positive_count: int
+    negative_count: int
+    neutral_count: int
+    positive_percentage: float
+    negative_percentage: float
+    neutral_percentage: float
+    avg_confidence: float
+    top_positive_comments: List[Dict[str, Any]]
+    top_negative_comments: List[Dict[str, Any]]
+    top_neutral_comments: List[Dict[str, Any]]
+    positive_keywords: List[str] = Field(default_factory=list, description="Top keywords from positive reviews")
+    negative_keywords: List[str] = Field(default_factory=list, description="Top keywords from negative reviews")
+    neutral_keywords: List[str] = Field(default_factory=list, description="Top keywords from neutral reviews")
+
+
+class BulkImportResponse(BaseModel):
+    """Response for bulk import."""
+    total_reviews: int
+    processed_reviews: int
+    products: Dict[str, ProductSentimentSummary]
+    processing_time_seconds: float
+    timestamp: str
+
+
+class ProductComparisonRequest(BaseModel):
+    """Request model for product comparison."""
+    product_1: ProductSentimentSummary = Field(..., description="First product data to compare")
+    product_2: ProductSentimentSummary = Field(..., description="Second product data to compare")
+
+
+class ProductComparisonResponse(BaseModel):
+    """Response model for product comparison."""
+    product_1: ProductSentimentSummary
+    product_2: ProductSentimentSummary
+    comparison: Dict[str, Any] = Field(..., description="Comparison metrics")
+    timestamp: str
+
+
+class BatchAnalysisRequest(BaseModel):
+    """Request model for batch text analysis with team/product context."""
+    feedback_items: List[FeedbackItem] = Field(..., description="List of feedback items to analyze")
+
+
+class SentimentResult(BaseModel):
+    """Response model for sentiment analysis result."""
+    text: str
+    sentiment: str
+    confidence: float
+    all_scores: Dict[str, float]
+    timestamp: str
+    team: Optional[str] = None
+    product: Optional[str] = None
+    metadata: Dict[str, Any]
+
+
+class AggregatedSentimentData(BaseModel):
+    """Response model for aggregated sentiment data."""
+    time: str
+    positive: int
+    neutral: int
+    negative: int
+    total: int
+    avg_confidence: float
+    team: Optional[str] = None
+    product: Optional[str] = None
+
+
+class ServiceStats(BaseModel):
+    """Response model for service statistics."""
+    total_analyses: int
+    days_analyzed: int
+    average_confidence: float
+    first_analysis: Optional[str]
+    last_analysis: Optional[str]
+    sentiment_distribution: Dict[str, int]
+
+
+class HealthResponse(BaseModel):
+    """Response model for health check."""
+    status: str
+    timestamp: str
+    model_loaded: bool
+    device: str
+
+
+# Global analyzer instance
+analyzer: Optional[SentimentAnalyzer] = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifespan manager."""
+    global analyzer
+    logger.info("Starting RoBERTa Sentiment Analysis Service...")
+    
+    try:
+        analyzer = get_analyzer()
+        logger.info("Service started successfully")
+    except Exception as e:
+        logger.error(f"Failed to start service: {e}")
+        raise
+    
+    yield
+    
+    logger.info("Shutting down service...")
+
+
+# Create FastAPI app
+app = FastAPI(
+    title="RoBERTa Sentiment Analysis Service",
+    description="A REST API service for sentiment analysis using RoBERTa models",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# Add CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Configure appropriately for production
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Include visualization router
+app.include_router(viz_router)
+
+
+@app.get("/health", response_model=HealthResponse)
+async def health_check():
+    """Health check endpoint."""
+    global analyzer
+    
+    if analyzer is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
+    
+    return HealthResponse(
+        status="healthy",
+        timestamp=datetime.now().isoformat(),
+        model_loaded=True,
+        device=analyzer.device
+    )
+
+
+@app.post("/analyze", response_model=SentimentResult)
+async def analyze_single_text(request: TextAnalysisRequest):
+    """
+    Analyze sentiment for a single text with team and product context.
+    
+    Args:
+        request: Text analysis request containing text, team, product, timestamp and optional metadata
+        
+    Returns:
+        Sentiment analysis result
+    """
+    global analyzer
+    
+    if analyzer is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
+    
+    try:
+        result = analyzer.analyze_single(
+            text=request.text,
+            team=request.team,
+            product=request.product,
+            timestamp=request.timestamp,
+            metadata=request.metadata
+        )
+        return SentimentResult(**result)
+    except Exception as e:
+        logger.error(f"Error in single text analysis: {e}")
+        raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
+
+
+@app.post("/analyze/batch", response_model=List[SentimentResult])
+async def analyze_batch_texts(request: BatchAnalysisRequest):
+    """
+    Analyze sentiment for a batch of feedback items with team and product context.
+    
+    Args:
+        request: Batch analysis request containing list of feedback items
+        
+    Returns:
+        List of sentiment analysis results
+    """
+    global analyzer
+    
+    if analyzer is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
+    
+    if len(request.feedback_items) == 0:
+        raise HTTPException(status_code=400, detail="No feedback items provided")
+    
+    if len(request.feedback_items) > 1000:
+        raise HTTPException(status_code=400, detail="Batch size too large (max 1000)")
+    
+    try:
+        # Convert Pydantic models to dictionaries
+        feedback_items = [item.dict() for item in request.feedback_items]
+        results = analyzer.analyze_batch(feedback_items)
+        return [SentimentResult(**result) for result in results]
+    except Exception as e:
+        logger.error(f"Error in batch analysis: {e}")
+        raise HTTPException(status_code=500, detail=f"Batch analysis failed: {str(e)}")
+
+
+@app.post("/analyze/bulk-import", response_model=BulkImportResponse)
+async def bulk_import_reviews(request: BulkImportRequest):
+    """
+    Bulk import reviews in Amazon dataset format and get classified output grouped by product.
+    
+    This endpoint:
+    1. Processes reviews through sentiment analysis
+    2. Groups results by product
+    3. Calculates sentiment statistics per product
+    4. Returns top comments for each category (positive, negative, neutral) per product
+    
+    Args:
+        request: Bulk import request with reviews in Amazon format
+        
+    Returns:
+        Bulk import response with product-grouped results and top comments
+    """
+    global analyzer
+    import time
+    
+    if analyzer is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
+    
+    if len(request.reviews) == 0:
+        raise HTTPException(status_code=400, detail="No reviews provided")
+    
+    if len(request.reviews) > 10000:
+        raise HTTPException(status_code=400, detail="Batch size too large (max 10000)")
+    
+    start_time = time.time()
+    
+    try:
+        # Convert Amazon format to internal format
+        feedback_items = []
+        for review in request.reviews:
+            text = review.Text
+            product = review.ProductId or 'unknown'
+            
+            # Parse timestamp (Amazon dataset uses Unix timestamps)
+            timestamp = datetime.now().isoformat()
+            if review.Time:
+                try:
+                    # Try Unix timestamp (integer or string)
+                    if isinstance(review.Time, (int, float)):
+                        timestamp = datetime.fromtimestamp(review.Time).isoformat()
+                    elif isinstance(review.Time, str):
+                        # Try Unix timestamp as string
+                        try:
+                            unix_ts = float(review.Time)
+                            timestamp = datetime.fromtimestamp(unix_ts).isoformat()
+                        except ValueError:
+                            # Try ISO format
+                            timestamp = datetime.fromisoformat(review.Time.replace('Z', '+00:00')).isoformat()
+                except Exception as e:
+                    logger.debug(f"Could not parse timestamp '{review.Time}': {e}")
+                    timestamp = datetime.now().isoformat()
+            
+            # Build metadata
+            metadata = {}
+            if review.Score is not None:
+                metadata['rating'] = float(review.Score)
+                if review.Score >= 4:
+                    metadata['expected_sentiment'] = 'positive'
+                elif review.Score <= 2:
+                    metadata['expected_sentiment'] = 'negative'
+                else:
+                    metadata['expected_sentiment'] = 'neutral'
+            
+            if review.Id:
+                metadata['review_id'] = review.Id
+            if review.UserId:
+                metadata['user_id'] = review.UserId
+            if review.ProfileName:
+                metadata['profile_name'] = review.ProfileName
+            if review.Summary:
+                metadata['summary'] = review.Summary
+            if review.HelpfulnessNumerator is not None:
+                metadata['helpfulness_numerator'] = review.HelpfulnessNumerator
+            if review.HelpfulnessDenominator is not None:
+                metadata['helpfulness_denominator'] = review.HelpfulnessDenominator
+            
+            feedback_items.append({
+                'text': text,
+                'product': product,
+                'timestamp': timestamp,
+                'team': None,
+                'metadata': metadata if metadata else None
+            })
+        
+        # Process through analyzer
+        results = analyzer.analyze_batch(
+            feedback_items,
+            batch_size=128,
+            store_results=True
+        )
+        
+        # Group by product
+        products_data = {}
+        for result in results:
+            product_id = result.get('product', 'unknown')
+            
+            if product_id not in products_data:
+                products_data[product_id] = {
+                    'reviews': [],
+                    'positive': 0,
+                    'negative': 0,
+                    'neutral': 0,
+                    'total_confidence': 0.0
+                }
+            
+            products_data[product_id]['reviews'].append(result)
+            products_data[product_id]['total_confidence'] += result.get('confidence', 0.0)
+            
+            # Count sentiments
+            sentiment = result.get('sentiment', '').lower()
+            if 'positive' in sentiment or 'label_2' in sentiment:
+                products_data[product_id]['positive'] += 1
+            elif 'negative' in sentiment or 'label_0' in sentiment:
+                products_data[product_id]['negative'] += 1
+            else:
+                products_data[product_id]['neutral'] += 1
+        
+        # Build response with top comments
+        products_summary = {}
+        for product_id, data in products_data.items():
+            total = len(data['reviews'])
+            avg_confidence = data['total_confidence'] / total if total > 0 else 0.0
+            
+            # Get top comments for each category
+            top_positive = get_top_comments(
+                data['reviews'],
+                'positive',
+                request.top_comments_per_category if request.include_top_comments else 0
+            )
+            top_negative = get_top_comments(
+                data['reviews'],
+                'negative',
+                request.top_comments_per_category if request.include_top_comments else 0
+            )
+            top_neutral = get_top_comments(
+                data['reviews'],
+                'neutral',
+                request.top_comments_per_category if request.include_top_comments else 0
+            )
+            
+            # Extract keywords for each sentiment category
+            positive_keywords = extract_keywords(data['reviews'], 'positive', top_n=10)
+            negative_keywords = extract_keywords(data['reviews'], 'negative', top_n=10)
+            neutral_keywords = extract_keywords(data['reviews'], 'neutral', top_n=10)
+            
+            products_summary[product_id] = ProductSentimentSummary(
+                product_id=product_id,
+                total_reviews=total,
+                positive_count=data['positive'],
+                negative_count=data['negative'],
+                neutral_count=data['neutral'],
+                positive_percentage=(data['positive'] / total * 100) if total > 0 else 0.0,
+                negative_percentage=(data['negative'] / total * 100) if total > 0 else 0.0,
+                neutral_percentage=(data['neutral'] / total * 100) if total > 0 else 0.0,
+                avg_confidence=avg_confidence,
+                top_positive_comments=top_positive,
+                top_negative_comments=top_negative,
+                top_neutral_comments=top_neutral,
+                positive_keywords=positive_keywords,
+                negative_keywords=negative_keywords,
+                neutral_keywords=neutral_keywords
+            )
+        
+        processing_time = time.time() - start_time
+        
+        return BulkImportResponse(
+            total_reviews=len(request.reviews),
+            processed_reviews=len(results),
+            products=products_summary,
+            processing_time_seconds=processing_time,
+            timestamp=datetime.now().isoformat()
+        )
+        
+    except Exception as e:
+        logger.error(f"Error in bulk import: {e}")
+        raise HTTPException(status_code=500, detail=f"Bulk import failed: {str(e)}")
+
+
+@app.post("/products/compare", response_model=ProductComparisonResponse)
+async def compare_products(request: ProductComparisonRequest):
+    """
+    Compare two products based on their sentiment analysis results.
+    
+    This endpoint:
+    1. Compares metrics (sentiment percentages, confidence, keywords)
+    2. Returns side-by-side comparison with differences
+    
+    Args:
+        request: Product comparison request with two product summaries
+        
+    Returns:
+        Product comparison response with both products' data and comparison metrics
+    """
+    try:
+        product_1 = request.product_1
+        product_2 = request.product_2
+        
+        # Calculate comparison metrics
+        comparison = {
+            'positive_percentage_diff': product_1.positive_percentage - product_2.positive_percentage,
+            'negative_percentage_diff': product_1.negative_percentage - product_2.negative_percentage,
+            'neutral_percentage_diff': product_1.neutral_percentage - product_2.neutral_percentage,
+            'confidence_diff': product_1.avg_confidence - product_2.avg_confidence,
+            'total_reviews_diff': product_1.total_reviews - product_2.total_reviews,
+            'better_product': (
+                product_1.product_id if product_1.positive_percentage > product_2.positive_percentage
+                else product_2.product_id
+            ),
+            'common_positive_keywords': list(set(product_1.positive_keywords) & set(product_2.positive_keywords)),
+            'common_negative_keywords': list(set(product_1.negative_keywords) & set(product_2.negative_keywords)),
+            'unique_positive_keywords_p1': list(set(product_1.positive_keywords) - set(product_2.positive_keywords)),
+            'unique_positive_keywords_p2': list(set(product_2.positive_keywords) - set(product_1.positive_keywords)),
+            'unique_negative_keywords_p1': list(set(product_1.negative_keywords) - set(product_2.negative_keywords)),
+            'unique_negative_keywords_p2': list(set(product_2.negative_keywords) - set(product_1.negative_keywords))
+        }
+        
+        return ProductComparisonResponse(
+            product_1=product_1,
+            product_2=product_2,
+            comparison=comparison,
+            timestamp=datetime.now().isoformat()
+        )
+        
+    except Exception as e:
+        logger.error(f"Error in product comparison: {e}")
+        raise HTTPException(status_code=500, detail=f"Product comparison failed: {str(e)}")
+
+
+def extract_keywords(reviews: List[Dict[str, Any]], sentiment: str, top_n: int = 10) -> List[str]:
+    """
+    Extract top keywords from reviews of a specific sentiment category.
+    
+    Uses word frequency analysis for fast, reliable keyword extraction
+    without requiring external model downloads.
+    
+    Args:
+        reviews: List of review results
+        sentiment: Sentiment category ('positive', 'negative', 'neutral')
+        top_n: Number of top keywords to return
+        
+    Returns:
+        List of top keywords
+    """
+    if top_n == 0:
+        return []
+    
+    # Filter by sentiment
+    sentiment_lower = sentiment.lower()
+    filtered_reviews = []
+    
+    for review in reviews:
+        review_sentiment = review.get('sentiment', '').lower()
+        is_match = False
+        
+        if sentiment_lower == 'positive':
+            is_match = 'positive' in review_sentiment or 'label_2' in review_sentiment
+        elif sentiment_lower == 'negative':
+            is_match = 'negative' in review_sentiment or 'label_0' in review_sentiment
+        else:  # neutral
+            is_match = 'neutral' in review_sentiment or 'label_1' in review_sentiment
+        
+        if is_match:
+            filtered_reviews.append(review)
+    
+    if not filtered_reviews:
+        return []
+    
+    # Combine all review texts into a single document
+    combined_text = ' '.join([review.get('text', '') for review in filtered_reviews])
+    
+    # Skip if text is too short
+    if len(combined_text.strip()) < 50:
+        return []
+    
+    # Use simple keyword extraction (KeyBERT disabled to avoid SSL/network issues)
+    # This uses word frequency analysis which is fast and doesn't require model downloads
+    return _extract_keywords_simple(filtered_reviews, top_n)
+
+
+def _extract_keywords_simple(reviews: List[Dict[str, Any]], top_n: int = 10) -> List[str]:
+    """
+    Fallback simple keyword extraction using word frequency.
+    
+    Args:
+        reviews: List of review results
+        top_n: Number of top keywords to return
+        
+    Returns:
+        List of top keywords
+    """
+    # Common stop words to exclude
+    stop_words = {
+        'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with',
+        'by', 'from', 'as', 'is', 'was', 'are', 'were', 'been', 'be', 'have', 'has', 'had',
+        'do', 'does', 'did', 'will', 'would', 'could', 'should', 'may', 'might', 'must',
+        'this', 'that', 'these', 'those', 'i', 'you', 'he', 'she', 'it', 'we', 'they',
+        'me', 'him', 'her', 'us', 'them', 'my', 'your', 'his', 'her', 'its', 'our', 'their',
+        'what', 'which', 'who', 'whom', 'whose', 'where', 'when', 'why', 'how', 'all',
+        'each', 'every', 'both', 'few', 'more', 'most', 'other', 'some', 'such', 'no',
+        'nor', 'not', 'only', 'own', 'same', 'so', 'than', 'too', 'very', 'can', 'just'
+    }
+    
+    # Extract words from all reviews
+    all_words = []
+    for review in reviews:
+        text = review.get('text', '').lower()
+        # Remove punctuation and split into words
+        words = re.findall(r'\b[a-z]{3,}\b', text)  # Words with 3+ letters
+        # Filter out stop words
+        words = [w for w in words if w not in stop_words and len(w) > 2]
+        all_words.extend(words)
+    
+    # Count word frequencies
+    word_counts = Counter(all_words)
+    
+    # Get top N keywords
+    top_keywords = [word for word, count in word_counts.most_common(top_n)]
+    
+    return top_keywords
+
+
+def get_top_comments(reviews: List[Dict[str, Any]], sentiment: str, top_n: int = 10) -> List[Dict[str, Any]]:
+    """
+    Get top N comments for a specific sentiment category.
+    
+    Ranking logic:
+    1. Confidence score (higher is better)
+    2. Helpfulness score (if available)
+    3. Recency (newer is better)
+    4. Text length (longer, more detailed reviews)
+    
+    Args:
+        reviews: List of review results
+        sentiment: Sentiment category ('positive', 'negative', 'neutral')
+        top_n: Number of top comments to return
+        
+    Returns:
+        List of top comments with ranking scores
+    """
+    if top_n == 0:
+        return []
+    
+    # Filter by sentiment
+    sentiment_lower = sentiment.lower()
+    filtered_reviews = []
+    
+    for review in reviews:
+        review_sentiment = review.get('sentiment', '').lower()
+        is_match = False
+        
+        if sentiment_lower == 'positive':
+            is_match = 'positive' in review_sentiment or 'label_2' in review_sentiment
+        elif sentiment_lower == 'negative':
+            is_match = 'negative' in review_sentiment or 'label_0' in review_sentiment
+        else:  # neutral
+            is_match = 'neutral' in review_sentiment or 'label_1' in review_sentiment
+        
+        if is_match:
+            filtered_reviews.append(review)
+    
+    if not filtered_reviews:
+        return []
+    
+    # Calculate ranking score for each review
+    scored_reviews = []
+    for review in filtered_reviews:
+        # Base score: confidence (0-1, weighted 40%)
+        confidence = review.get('confidence', 0.0)
+        confidence_score = confidence * 0.4
+        
+        # Helpfulness score (if available, weighted 30%)
+        helpfulness_score = 0.0
+        metadata = review.get('metadata', {})
+        if metadata:
+            num = metadata.get('helpfulness_numerator', 0)
+            den = metadata.get('helpfulness_denominator', 0)
+            if den > 0:
+                helpfulness_ratio = num / den
+                helpfulness_score = helpfulness_ratio * 0.3
+        
+        # Recency score (weighted 20%)
+        # Newer reviews get higher score (normalized to 0-1)
+        try:
+            timestamp = review.get('timestamp', datetime.now().isoformat())
+            if isinstance(timestamp, str):
+                # Try ISO format first
+                try:
+                    review_date = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+                except ValueError:
+                    # Try Unix timestamp
+                    try:
+                        unix_ts = float(timestamp)
+                        review_date = datetime.fromtimestamp(unix_ts)
+                    except (ValueError, TypeError):
+                        review_date = datetime.now()
+            elif isinstance(timestamp, (int, float)):
+                # Unix timestamp
+                review_date = datetime.fromtimestamp(timestamp)
+            else:
+                review_date = timestamp if isinstance(timestamp, datetime) else datetime.now()
+            
+            # Days since review (more recent = higher score)
+            if isinstance(review_date, datetime):
+                if review_date.tzinfo:
+                    review_date = review_date.replace(tzinfo=None)
+                days_ago = (datetime.now() - review_date).days
+            else:
+                days_ago = 0
+            
+            # Normalize: 0 days = 1.0, 365 days = 0.0
+            recency_score = max(0.0, 1.0 - (days_ago / 365.0)) * 0.2
+        except Exception as e:
+            logger.debug(f"Could not calculate recency score: {e}")
+            recency_score = 0.1  # Default if can't parse
+        
+        # Text quality score (weighted 10%)
+        # Longer, more detailed reviews get higher score
+        text = review.get('text', '')
+        text_length = len(text)
+        # Normalize: 0-1000 chars = 0-1.0
+        text_score = min(1.0, text_length / 1000.0) * 0.1
+        
+        # Total score
+        total_score = confidence_score + helpfulness_score + recency_score + text_score
+        
+        scored_reviews.append({
+            'text': text,
+            'sentiment': review.get('sentiment', ''),
+            'confidence': confidence,
+            'product': review.get('product', 'unknown'),
+            'timestamp': review.get('timestamp', ''),
+            'metadata': metadata,
+            'ranking_score': total_score,
+            'confidence_score': confidence_score,
+            'helpfulness_score': helpfulness_score,
+            'recency_score': recency_score,
+            'text_score': text_score
+        })
+    
+    # Sort by ranking score (descending)
+    scored_reviews.sort(key=lambda x: x['ranking_score'], reverse=True)
+    
+    # Return top N
+    return scored_reviews[:top_n]
+
+
+@app.post("/analyze/amazon-format", response_model=List[SentimentResult])
+async def analyze_amazon_format(request: AmazonBatchRequest):
+    """
+    Analyze sentiment for reviews in Amazon dataset format.
+    
+    Accepts reviews in Amazon dataset format with columns:
+    - Text: Review text (required)
+    - ProductId: Product identifier
+    - Score: Rating (1-5)
+    - Time: Review timestamp
+    - Other fields: Id, UserId, ProfileName, Summary, etc.
+    
+    Args:
+        request: Batch request containing list of Amazon format reviews
+        
+    Returns:
+        List of sentiment analysis results with product and metadata
+    """
+    global analyzer
+    
+    if analyzer is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
+    
+    if len(request.reviews) == 0:
+        raise HTTPException(status_code=400, detail="No reviews provided")
+    
+    if len(request.reviews) > 1000:
+        raise HTTPException(status_code=400, detail="Batch size too large (max 1000)")
+    
+    try:
+        # Convert Amazon format to internal format
+        feedback_items = []
+        for review in request.reviews:
+            # Extract text (required)
+            text = review.Text
+            
+            # Extract product ID
+            product = review.ProductId or 'unknown'
+            
+            # Extract timestamp
+            timestamp = review.Time or datetime.now().isoformat()
+            
+            # Build metadata from all fields
+            metadata = {}
+            if review.Score is not None:
+                metadata['rating'] = float(review.Score)
+                # Map rating to expected sentiment
+                if review.Score >= 4:
+                    metadata['expected_sentiment'] = 'positive'
+                elif review.Score <= 2:
+                    metadata['expected_sentiment'] = 'negative'
+                else:
+                    metadata['expected_sentiment'] = 'neutral'
+            
+            # Store all other fields in metadata
+            if review.Id:
+                metadata['review_id'] = review.Id
+            if review.UserId:
+                metadata['user_id'] = review.UserId
+            if review.ProfileName:
+                metadata['profile_name'] = review.ProfileName
+            if review.Summary:
+                metadata['summary'] = review.Summary
+            if review.HelpfulnessNumerator is not None:
+                metadata['helpfulness_numerator'] = review.HelpfulnessNumerator
+            if review.HelpfulnessDenominator is not None:
+                metadata['helpfulness_denominator'] = review.HelpfulnessDenominator
+            
+            feedback_items.append({
+                'text': text,
+                'product': product,
+                'timestamp': timestamp,
+                'team': None,
+                'metadata': metadata if metadata else None
+            })
+        
+        # Process through analyzer
+        results = analyzer.analyze_batch(feedback_items, batch_size=128, store_results=True)
+        return [SentimentResult(**result) for result in results]
+        
+    except Exception as e:
+        logger.error(f"Error in Amazon format analysis: {e}")
+        raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
+
+
+@app.get("/sentiment/timeseries", response_model=List[AggregatedSentimentData])
+async def get_sentiment_timeseries(
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    group_by: str = "hour",
+    team: Optional[str] = None,
+    product: Optional[str] = None
+):
+    """
+    Get aggregated sentiment data over time with optional team/product filtering.
+    
+    Args:
+        start_time: Start time in ISO format (default: 24 hours ago)
+        end_time: End time in ISO format (default: now)
+        group_by: Time grouping - "hour", "day", or "week" (default: "hour")
+        team: Filter by team name (optional)
+        product: Filter by product name (optional)
+        
+    Returns:
+        List of aggregated sentiment data points
+    """
+    global analyzer
+    
+    if analyzer is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
+    
+    if group_by not in ["hour", "day", "week"]:
+        raise HTTPException(status_code=400, detail="group_by must be 'hour', 'day', or 'week'")
+    
+    try:
+        # Parse time parameters
+        start_dt = None
+        end_dt = None
+        
+        if start_time:
+            start_dt = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+        if end_time:
+            end_dt = datetime.fromisoformat(end_time.replace('Z', '+00:00'))
+        
+        results = analyzer.get_aggregated_sentiment(start_dt, end_dt, group_by, team, product)
+        return [AggregatedSentimentData(**result) for result in results]
+        
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid time format: {str(e)}")
+    except Exception as e:
+        logger.error(f"Error getting timeseries data: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to get timeseries data: {str(e)}")
+
+
+@app.get("/sentiment/statistics", response_model=ServiceStats)
+async def get_service_statistics():
+    """
+    Get overall statistics about the sentiment analysis service.
+    
+    Returns:
+        Service statistics including total analyses, confidence scores, etc.
+    """
+    global analyzer
+    
+    if analyzer is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
+    
+    try:
+        stats = analyzer.get_statistics()
+        return ServiceStats(**stats)
+    except Exception as e:
+        logger.error(f"Error getting statistics: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to get statistics: {str(e)}")
+
+
+@app.get("/products")
+async def get_products_list(
+    limit: int = 100,
+    offset: int = 0,
+    min_reviews: int = 1
+):
+    """
+    Get list of products with pagination and sentiment statistics.
+    
+    Args:
+        limit: Maximum number of products to return (default: 100)
+        offset: Number of products to skip (default: 0)
+        min_reviews: Minimum number of reviews per product (default: 1)
+        
+    Returns:
+        Dictionary with products list and pagination info
+    """
+    global analyzer
+    
+    if analyzer is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
+    
+    if limit > 1000:
+        raise HTTPException(status_code=400, detail="Limit cannot exceed 1000")
+    
+    try:
+        result = analyzer.get_products_list(limit=limit, offset=offset, min_reviews=min_reviews)
+        return result
+    except Exception as e:
+        logger.error(f"Error getting products list: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to get products list: {str(e)}")
+
+
+@app.get("/products/{product_id}/timeseries", response_model=List[AggregatedSentimentData])
+async def get_product_timeseries(
+    product_id: str,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    group_by: str = "day"
+):
+    """
+    Get time series data for a specific product.
+    
+    Args:
+        product_id: Product identifier
+        start_time: Start time in ISO format (default: 30 days ago)
+        end_time: End time in ISO format (default: now)
+        group_by: Time grouping - "hour", "day", or "week" (default: "day")
+        
+    Returns:
+        List of aggregated sentiment data points for the product
+    """
+    global analyzer
+    
+    if analyzer is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
+    
+    if group_by not in ["hour", "day", "week"]:
+        raise HTTPException(status_code=400, detail="group_by must be 'hour', 'day', or 'week'")
+    
+    try:
+        # Parse time parameters
+        start_dt = None
+        end_dt = None
+        
+        if start_time:
+            start_dt = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+        else:
+            # Default to 30 days ago
+            start_dt = datetime.now() - timedelta(days=30)
+        
+        if end_time:
+            end_dt = datetime.fromisoformat(end_time.replace('Z', '+00:00'))
+        else:
+            end_dt = datetime.now()
+        
+        results = analyzer.get_product_timeseries(
+            product_id=product_id,
+            start_time=start_dt,
+            end_time=end_dt,
+            group_by=group_by
+        )
+        return [AggregatedSentimentData(**result) for result in results]
+        
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid time format: {str(e)}")
+    except Exception as e:
+        logger.error(f"Error getting product timeseries: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to get product timeseries: {str(e)}")
+
+
+@app.get("/products/timeseries/all")
+async def get_all_products_timeseries(
+    limit: int = 50,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    group_by: str = "day",
+    product_ids: Optional[str] = None
+):
+    """
+    Get time series data for multiple products, suitable for UI display.
+    
+    Args:
+        limit: Maximum number of products if product_ids not specified (default: 50)
+        start_time: Start time in ISO format (default: 30 days ago)
+        end_time: End time in ISO format (default: now)
+        group_by: Time grouping - "hour", "day", or "week" (default: "day")
+        product_ids: Comma-separated list of product IDs (optional, if not provided uses top products)
+        
+    Returns:
+        Dictionary with time series data organized by product ID
+    """
+    global analyzer
+    
+    if analyzer is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
+    
+    if group_by not in ["hour", "day", "week"]:
+        raise HTTPException(status_code=400, detail="group_by must be 'hour', 'day', or 'week'")
+    
+    if limit > 200:
+        raise HTTPException(status_code=400, detail="Limit cannot exceed 200")
+    
+    try:
+        # Parse product IDs if provided
+        product_ids_list = None
+        if product_ids:
+            product_ids_list = [pid.strip() for pid in product_ids.split(',')]
+        
+        # Parse time parameters
+        start_dt = None
+        end_dt = None
+        
+        if start_time:
+            start_dt = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+        else:
+            # Default to 30 days ago
+            start_dt = datetime.now() - timedelta(days=30)
+        
+        if end_time:
+            end_dt = datetime.fromisoformat(end_time.replace('Z', '+00:00'))
+        else:
+            end_dt = datetime.now()
+        
+        results = analyzer.get_products_timeseries(
+            product_ids=product_ids_list,
+            limit=limit,
+            start_time=start_dt,
+            end_time=end_dt,
+            group_by=group_by
+        )
+        return results
+        
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid time format: {str(e)}")
+    except Exception as e:
+        logger.error(f"Error getting products timeseries: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to get products timeseries: {str(e)}")
+
+
+@app.get("/")
+async def root():
+    """Root endpoint with API information."""
+    return {
+        "message": "RoBERTa Sentiment Analysis Service",
+        "version": "1.0.0",
+        "endpoints": {
+            "health": "/health",
+            "analyze_single": "/analyze",
+            "analyze_batch": "/analyze/batch",
+            "timeseries": "/sentiment/timeseries",
+            "statistics": "/sentiment/statistics",
+            "products_list": "/products",
+            "product_timeseries": "/products/{product_id}/timeseries",
+            "all_products_timeseries": "/products/timeseries/all",
+            "amazon_format": "/analyze/amazon-format",
+            "bulk_import": "/analyze/bulk-import",
+            "visualization": {
+                "timeseries_chart": "/api/viz/sentiment-timeseries",
+                "dashboard": "/api/viz/sentiment-dashboard",
+                "summary": "/api/viz/sentiment-summary"
+            },
+            "docs": "/docs"
+        }
+    }
+
+
+if __name__ == "__main__":
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+        log_level="info"
+    )
