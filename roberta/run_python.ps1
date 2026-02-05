@@ -9,14 +9,14 @@ param(
     [string[]]$Arguments
 )
 
-$PythonPath = "C:\Users\svijapur\AppData\Local\Programs\Python\Python314\python.exe"
+$PythonPath = "python"
 
-if (-not (Test-Path $PythonPath)) {
-    Write-Host "Error: Python not found at $PythonPath" -ForegroundColor Red
+if (-not (Get-Command $PythonPath -ErrorAction SilentlyContinue)) {
+    Write-Host "Error: Python not found in PATH" -ForegroundColor Red
     exit 1
 }
 
-Write-Host "Using Python: $PythonPath" -ForegroundColor Green
+Write-Host "Using Python: $(Get-Command $PythonPath | Select-Object -ExpandProperty Source)" -ForegroundColor Green
 
 if (-not (Test-Path $Script)) {
     Write-Host "Error: Script not found: $Script" -ForegroundColor Red

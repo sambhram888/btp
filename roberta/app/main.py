@@ -15,6 +15,8 @@ from typing import List, Dict, Any, Optional
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import uvicorn
@@ -57,6 +59,8 @@ class AmazonReviewItem(BaseModel):
     Score: Optional[float] = Field(default=None, description="Rating score (1-5)")
     Time: Optional[str] = Field(default=None, description="Review timestamp")
     Summary: Optional[str] = Field(default=None, description="Review summary")
+    ProductName: Optional[str] = Field(default=None, description="Product Name")
+    ProductDescription: Optional[str] = Field(default=None, description="Product Description")
     Text: str = Field(..., description="Review text (required)")
 
 
@@ -84,6 +88,10 @@ class ProductSentimentSummary(BaseModel):
     negative_percentage: float
     neutral_percentage: float
     avg_confidence: float
+    # New field for detailed emotion breakdown
+    emotion_counts: Dict[str, int] = Field(default_factory=dict, description="Counts for each specific emotion")
+    product_name: Optional[str] = Field(default=None, description="Name of the product")
+    product_description: Optional[str] = Field(default=None, description="Concise description/summary of the product")
     top_positive_comments: List[Dict[str, Any]]
     top_negative_comments: List[Dict[str, Any]]
     top_neutral_comments: List[Dict[str, Any]]
@@ -203,6 +211,13 @@ app.add_middleware(
 
 # Include visualization router
 app.include_router(viz_router)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_ui():
+    """Serve the bulk import UI"""
+    with open("bulk_import_ui.html", "r", encoding="utf-8") as f:
+        return HTMLResponse(content=f.read())
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -366,11 +381,17 @@ async def bulk_import_reviews(request: BulkImportRequest):
             
             feedback_items.append({
                 'text': text,
-                'product': product,
-                'timestamp': timestamp,
                 'team': None,
-                'metadata': metadata if metadata else None
+                'product': product,
+                'metadata': metadata if metadata else {}
             })
+            
+            # Store potential product name mapping in metadata so it survives analysis
+            if review.ProductName:
+                feedback_items[-1]['metadata']['product_name'] = review.ProductName
+            
+            if review.ProductDescription:
+                feedback_items[-1]['metadata']['product_description'] = review.ProductDescription
         
         # Process through analyzer
         results = analyzer.analyze_batch(
@@ -390,19 +411,48 @@ async def bulk_import_reviews(request: BulkImportRequest):
                     'positive': 0,
                     'negative': 0,
                     'neutral': 0,
-                    'total_confidence': 0.0
+                    'positive': 0,
+                    'negative': 0,
+                    'neutral': 0,
+                    'total_confidence': 0.0,
+                    'total_confidence': 0.0,
+                    'product_names': Counter(),
+                    'product_descriptions': Counter()
                 }
             
             products_data[product_id]['reviews'].append(result)
             products_data[product_id]['total_confidence'] += result.get('confidence', 0.0)
             
+            # Track product names from metadata
+            meta = result.get('metadata', {})
+            if meta and 'product_name' in meta:
+                products_data[product_id]['product_names'][meta['product_name']] += 1
+            
+            if meta and 'product_description' in meta:
+                products_data[product_id]['product_descriptions'][meta['product_description']] += 1
+
+            
             # Count sentiments
             sentiment = result.get('sentiment', '').lower()
-            if 'positive' in sentiment or 'label_2' in sentiment:
+            
+            # Initialize emotion counts if not present
+            if 'emotion_counts' not in products_data[product_id]:
+                products_data[product_id]['emotion_counts'] = Counter()
+            
+            # Update specific emotion count
+            products_data[product_id]['emotion_counts'][sentiment] += 1
+            
+            # Aggregation for legacy 3-way sentiment (Positive/Negative/Neutral)
+            # Map specific emotions to broad categories
+            is_positive = sentiment in ['joy', 'positive', 'label_2']
+            is_negative = sentiment in ['anger', 'disgust', 'fear', 'sadness', 'negative', 'label_0']
+            
+            if is_positive:
                 products_data[product_id]['positive'] += 1
-            elif 'negative' in sentiment or 'label_0' in sentiment:
+            elif is_negative:
                 products_data[product_id]['negative'] += 1
             else:
+                # Neutral, Surprise, and everything else fall here
                 products_data[product_id]['neutral'] += 1
         
         # Build response with top comments
@@ -433,6 +483,23 @@ async def bulk_import_reviews(request: BulkImportRequest):
             negative_keywords = extract_keywords(data['reviews'], 'negative', top_n=10)
             neutral_keywords = extract_keywords(data['reviews'], 'neutral', top_n=10)
             
+            # Determine Product Name (most common if available)
+            product_name = data['product_names'].most_common(1)[0][0] if data['product_names'] else None
+            
+            # Determine Product Description (most common if available)
+            product_description_from_csv = data['product_descriptions'].most_common(1)[0][0] if data['product_descriptions'] else None
+            
+            # Generate Description from top keywords (Concise summary)
+            all_keywords = []
+            seen_keywords = set()
+            for k in positive_keywords + negative_keywords:
+                if k not in seen_keywords:
+                    all_keywords.append(k)
+                    seen_keywords.add(k)
+            
+            # Use CSV description if available, otherwise fallback to keywords
+            product_description = product_description_from_csv if product_description_from_csv else ("Key themes: " + ", ".join(all_keywords[:5]) if all_keywords else "No key themes detected.")
+
             products_summary[product_id] = ProductSentimentSummary(
                 product_id=product_id,
                 total_reviews=total,
@@ -443,6 +510,9 @@ async def bulk_import_reviews(request: BulkImportRequest):
                 negative_percentage=(data['negative'] / total * 100) if total > 0 else 0.0,
                 neutral_percentage=(data['neutral'] / total * 100) if total > 0 else 0.0,
                 avg_confidence=avg_confidence,
+                emotion_counts=dict(data.get('emotion_counts', {})),
+                product_name=product_name,
+                product_description=product_description,
                 top_positive_comments=top_positive,
                 top_negative_comments=top_negative,
                 top_neutral_comments=top_neutral,
@@ -543,11 +613,11 @@ def extract_keywords(reviews: List[Dict[str, Any]], sentiment: str, top_n: int =
         is_match = False
         
         if sentiment_lower == 'positive':
-            is_match = 'positive' in review_sentiment or 'label_2' in review_sentiment
+            is_match = review_sentiment in ['joy', 'positive', 'label_2']
         elif sentiment_lower == 'negative':
-            is_match = 'negative' in review_sentiment or 'label_0' in review_sentiment
+            is_match = review_sentiment in ['anger', 'disgust', 'fear', 'sadness', 'negative', 'label_0']
         else:  # neutral
-            is_match = 'neutral' in review_sentiment or 'label_1' in review_sentiment
+            is_match = review_sentiment in ['neutral', 'surprise', 'label_1']
         
         if is_match:
             filtered_reviews.append(review)
@@ -639,11 +709,11 @@ def get_top_comments(reviews: List[Dict[str, Any]], sentiment: str, top_n: int =
         is_match = False
         
         if sentiment_lower == 'positive':
-            is_match = 'positive' in review_sentiment or 'label_2' in review_sentiment
+            is_match = review_sentiment in ['joy', 'positive', 'label_2']
         elif sentiment_lower == 'negative':
-            is_match = 'negative' in review_sentiment or 'label_0' in review_sentiment
+            is_match = review_sentiment in ['anger', 'disgust', 'fear', 'sadness', 'negative', 'label_0']
         else:  # neutral
-            is_match = 'neutral' in review_sentiment or 'label_1' in review_sentiment
+            is_match = review_sentiment in ['neutral', 'surprise', 'label_1']
         
         if is_match:
             filtered_reviews.append(review)
@@ -1049,12 +1119,383 @@ async def get_all_products_timeseries(
         raise HTTPException(status_code=500, detail=f"Failed to get products timeseries: {str(e)}")
 
 
+@app.get("/api/analytics/insights")
+async def get_analytics_insights():
+    """Get comprehensive analytics insights for the dashboard."""
+    try:
+        analyzer = get_analyzer()
+        
+        # Get basic statistics
+        stats = analyzer.get_statistics()
+        
+        # Get top performing products (by positive sentiment ratio)
+        products = analyzer.get_products_list(limit=100)
+        top_products = []
+        attention_products = []
+        
+        for product in products.get('products', []):
+            total_reviews = product['total_reviews']
+            if total_reviews >= 3:  # Only consider products with at least 3 reviews
+                positive_ratio = product['positive_percentage'] / 100
+                negative_ratio = product['negative_percentage'] / 100
+                
+                if positive_ratio >= 0.7:  # 70% or more positive
+                    top_products.append({
+                        'product_id': product['product_id'],
+                        'positive_ratio': positive_ratio,
+                        'total_reviews': total_reviews,
+                        'score': positive_ratio * 100
+                    })
+                
+                if negative_ratio >= 0.3:  # 30% or more negative
+                    attention_products.append({
+                        'product_id': product['product_id'],
+                        'negative_ratio': negative_ratio,
+                        'total_reviews': total_reviews,
+                        'score': negative_ratio * 100
+                    })
+        
+        # Sort by score
+        top_products.sort(key=lambda x: x['score'], reverse=True)
+        attention_products.sort(key=lambda x: x['score'], reverse=True)
+        
+        return {
+            "statistics": stats,
+            "top_products": top_products[:5],
+            "attention_products": attention_products[:5],
+            "insights": {
+                "total_products_analyzed": len(products.get('products', [])),
+                "high_performing_products": len(top_products),
+                "products_needing_attention": len(attention_products)
+            }
+        }
+        
+    except Exception as e:
+        logger.error(f"Error getting analytics insights: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to get analytics insights: {str(e)}")
+
+
+@app.get("/api/suggestions/generate")
+async def generate_suggestions(
+    sentiment_filter: Optional[str] = None,
+    customer_type_filter: Optional[str] = None,
+    product_id: Optional[str] = None
+):
+    """Generate smart suggestions based on sentiment analysis data."""
+    try:
+        analyzer = get_analyzer()
+        
+        # Build query conditions
+        conditions = []
+        params = []
+        
+        if sentiment_filter and sentiment_filter != 'all':
+            conditions.append("sentiment_label = ?")
+            params.append(sentiment_filter)
+        
+        if customer_type_filter and customer_type_filter != 'all':
+            conditions.append("team = ?")  # Assuming team field is used for customer type
+            params.append(customer_type_filter)
+        
+        if product_id:
+            conditions.append("product = ?")
+            params.append(product_id)
+        
+        # Get filtered data
+        where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
+        
+        import sqlite3
+        with sqlite3.connect(analyzer.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(f"""
+                SELECT sentiment_label, product, team, confidence_score, timestamp, text
+                FROM sentiment_results
+                {where_clause}
+                ORDER BY timestamp DESC
+                LIMIT 1000
+            """, params)
+            
+            results = cursor.fetchall()
+        
+        # Analyze data and generate suggestions
+        suggestions = []
+        
+        if results:
+            # Count sentiments
+            sentiment_counts = {'positive': 0, 'negative': 0, 'neutral': 0}
+            product_sentiment = {}
+            customer_type_sentiment = {}
+            
+            for row in results:
+                sentiment, product, team, confidence, timestamp, text = row
+                
+                # Normalize sentiment labels
+                sentiment_normalized = sentiment.lower()
+                if sentiment_normalized in ['positive', 'joy']:
+                    sentiment_key = 'positive'
+                elif sentiment_normalized in ['negative', 'sadness', 'disgust']:
+                    sentiment_key = 'negative'
+                else:
+                    sentiment_key = 'neutral'
+                
+                sentiment_counts[sentiment_key] += 1
+                
+                # Track by product
+                if product not in product_sentiment:
+                    product_sentiment[product] = {'positive': 0, 'negative': 0, 'neutral': 0, 'total': 0}
+                product_sentiment[product][sentiment_key] += 1
+                product_sentiment[product]['total'] += 1
+                
+                # Track by customer type
+                if team and team not in customer_type_sentiment:
+                    customer_type_sentiment[team] = {'positive': 0, 'negative': 0, 'neutral': 0, 'total': 0}
+                if team:
+                    customer_type_sentiment[team][sentiment_key] += 1
+                    customer_type_sentiment[team]['total'] += 1
+            
+            total_reviews = len(results)
+            
+            # Generate suggestions based on analysis
+            
+            # 1. Overall sentiment suggestions
+            negative_ratio = sentiment_counts['negative'] / total_reviews
+            positive_ratio = sentiment_counts['positive'] / total_reviews
+            
+            if negative_ratio > 0.4:
+                suggestions.append({
+                    'category': 'Quality Improvement',
+                    'priority': 'high',
+                    'title': 'Address Quality Concerns',
+                    'description': f'High negative sentiment detected ({negative_ratio:.1%}). Consider reviewing product quality and customer service processes.',
+                    'data_points': sentiment_counts['negative'],
+                    'action_items': [
+                        'Review recent negative feedback for common issues',
+                        'Implement quality control measures',
+                        'Improve customer service response time'
+                    ]
+                })
+            
+            if positive_ratio > 0.7:
+                suggestions.append({
+                    'category': 'Marketing Opportunity',
+                    'priority': 'medium',
+                    'title': 'Leverage Positive Feedback',
+                    'description': f'High positive sentiment ({positive_ratio:.1%}) presents marketing opportunities.',
+                    'data_points': sentiment_counts['positive'],
+                    'action_items': [
+                        'Feature positive reviews in marketing materials',
+                        'Encourage satisfied customers to leave reviews',
+                        'Create case studies from positive feedback'
+                    ]
+                })
+            
+            # 2. Product-specific suggestions
+            for product, data in product_sentiment.items():
+                if data['total'] >= 5:  # Only for products with sufficient data
+                    negative_ratio = data['negative'] / data['total']
+                    positive_ratio = data['positive'] / data['total']
+                    
+                    if negative_ratio > 0.5:
+                        suggestions.append({
+                            'category': 'Product Improvement',
+                            'priority': 'high',
+                            'title': f'Improve {product}',
+                            'description': f'{product} shows high negative sentiment ({negative_ratio:.1%}). Immediate attention required.',
+                            'data_points': data['negative'],
+                            'action_items': [
+                                f'Investigate specific issues with {product}',
+                                'Consider product redesign or discontinuation',
+                                'Implement targeted customer support for this product'
+                            ]
+                        })
+                    elif positive_ratio > 0.8:
+                        suggestions.append({
+                            'category': 'Success Story',
+                            'priority': 'low',
+                            'title': f'Promote {product}',
+                            'description': f'{product} shows excellent sentiment ({positive_ratio:.1%}). Consider featuring prominently.',
+                            'data_points': data['positive'],
+                            'action_items': [
+                                f'Feature {product} in marketing campaigns',
+                                'Analyze what makes this product successful',
+                                'Apply learnings to other products'
+                            ]
+                        })
+            
+            # 3. Customer type suggestions
+            for customer_type, data in customer_type_sentiment.items():
+                if data['total'] >= 10:  # Only for customer types with sufficient data
+                    negative_ratio = data['negative'] / data['total']
+                    
+                    if negative_ratio > 0.4:
+                        suggestions.append({
+                            'category': 'Customer Retention',
+                            'priority': 'medium',
+                            'title': f'Improve {customer_type} Customer Experience',
+                            'description': f'{customer_type} customers show higher negative sentiment ({negative_ratio:.1%}).',
+                            'data_points': data['negative'],
+                            'action_items': [
+                                f'Create targeted support program for {customer_type} customers',
+                                'Survey this customer segment for specific pain points',
+                                'Develop specialized offerings for this segment'
+                            ]
+                        })
+        
+        # Default suggestion if no specific issues found
+        if not suggestions:
+            suggestions.append({
+                'category': 'General',
+                'priority': 'low',
+                'title': 'Continue Monitoring',
+                'description': 'Current sentiment levels are stable. Continue monitoring for trends.',
+                'data_points': len(results),
+                'action_items': [
+                    'Maintain current quality standards',
+                    'Regular sentiment analysis reviews',
+                    'Proactive customer feedback collection'
+                ]
+            })
+        
+        # Sort by priority
+        priority_order = {'high': 3, 'medium': 2, 'low': 1}
+        suggestions.sort(key=lambda x: priority_order.get(x['priority'], 0), reverse=True)
+        
+        return {
+            'suggestions': suggestions,
+            'analysis_summary': {
+                'total_reviews_analyzed': len(results),
+                'sentiment_distribution': sentiment_counts,
+                'filters_applied': {
+                    'sentiment': sentiment_filter,
+                    'customer_type': customer_type_filter,
+                    'product_id': product_id
+                }
+            }
+        }
+        
+    except Exception as e:
+        logger.error(f"Error generating suggestions: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to generate suggestions: {str(e)}")
+
+
+@app.get("/api/dashboard/summary")
+async def get_dashboard_summary():
+    """Get summary data for the main dashboard."""
+    try:
+        analyzer = get_analyzer()
+        
+        # Get basic statistics
+        stats = analyzer.get_statistics()
+        
+        # Get recent sentiment trends (last 30 days)
+        end_time = datetime.now()
+        start_time = end_time - timedelta(days=30)
+        
+        timeseries_data = analyzer.get_aggregated_sentiment(
+            start_time=start_time,
+            end_time=end_time,
+            group_by='day'
+        )
+        
+        # Get product performance
+        products = analyzer.get_products_list(limit=20)
+        
+        return {
+            'statistics': stats,
+            'recent_trends': timeseries_data,
+            'top_products': products,
+            'summary': {
+                'total_analyzed': stats.get('total_analyses', 0),
+                'average_confidence': stats.get('average_confidence', 0),
+                'days_of_data': stats.get('days_analyzed', 0),
+                'last_updated': datetime.now().isoformat()
+            }
+        }
+        
+    except Exception as e:
+        logger.error(f"Error getting dashboard summary: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to get dashboard summary: {str(e)}")
+
+
+@app.get("/professional_dashboard.html", response_class=HTMLResponse)
+async def get_professional_dashboard():
+    """Serve the professional dashboard HTML file."""
+    try:
+        with open("professional_dashboard.html", "r", encoding="utf-8") as f:
+            content = f.read()
+        return HTMLResponse(content=content)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Professional dashboard not found")
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+async def get_dashboard_redirect():
+    """Redirect to professional dashboard."""
+    return await get_professional_dashboard()
+
+
+@app.get("/debug", response_class=HTMLResponse)
+async def get_debug_dashboard():
+    """Serve the debug dashboard HTML file."""
+    try:
+        with open("debug_dashboard.html", "r", encoding="utf-8") as f:
+            content = f.read()
+        return HTMLResponse(content=content)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Debug dashboard not found")
+
+
+@app.get("/working_dashboard.html", response_class=HTMLResponse)
+async def get_working_dashboard():
+    """Serve the working dashboard HTML file."""
+    try:
+        with open("working_dashboard.html", "r", encoding="utf-8") as f:
+            content = f.read()
+        return HTMLResponse(content=content)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Working dashboard not found")
+
+
+@app.get("/fixed_dashboard.html", response_class=HTMLResponse)
+async def get_fixed_dashboard():
+    """Serve the fixed dashboard HTML file."""
+    try:
+        with open("fixed_dashboard.html", "r", encoding="utf-8") as f:
+            content = f.read()
+        return HTMLResponse(content=content)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Fixed dashboard not found")
+
+
+@app.get("/fixed_complete_dashboard.html", response_class=HTMLResponse)
+async def get_fixed_complete_dashboard():
+    """Serve the fixed complete dashboard HTML file."""
+    try:
+        with open("fixed_complete_dashboard.html", "r", encoding="utf-8") as f:
+            content = f.read()
+        return HTMLResponse(content=content)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Fixed complete dashboard not found")
+
+
+@app.get("/test_professional.html", response_class=HTMLResponse)
+async def get_test_professional():
+    """Serve the test professional dashboard HTML file."""
+    try:
+        with open("test_professional.html", "r", encoding="utf-8") as f:
+            content = f.read()
+        return HTMLResponse(content=content)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Test professional dashboard not found")
+
+
 @app.get("/")
 async def root():
     """Root endpoint with API information."""
     return {
         "message": "RoBERTa Sentiment Analysis Service",
-        "version": "1.0.0",
+        "version": "2.0.0",
+        "dashboard": "http://localhost:8000/professional_dashboard.html",
         "endpoints": {
             "health": "/health",
             "analyze_single": "/analyze",
@@ -1066,6 +1507,11 @@ async def root():
             "all_products_timeseries": "/products/timeseries/all",
             "amazon_format": "/analyze/amazon-format",
             "bulk_import": "/analyze/bulk-import",
+            "analytics": {
+                "insights": "/api/analytics/insights",
+                "suggestions": "/api/suggestions/generate",
+                "dashboard_summary": "/api/dashboard/summary"
+            },
             "visualization": {
                 "timeseries_chart": "/api/viz/sentiment-timeseries",
                 "dashboard": "/api/viz/sentiment-dashboard",

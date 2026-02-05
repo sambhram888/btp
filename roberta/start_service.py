@@ -54,7 +54,8 @@ def start_service(host="0.0.0.0", port=8000, reload=False, log_level="info"):
     print(f"   Port: {port}")
     print(f"   Reload: {reload}")
     print(f"   Log Level: {log_level}")
-    print(f"   API Docs: http://{host}:{port}/docs")
+    print(f"   API Docs: http://localhost:{port}/docs")
+    print(f"   App UI:   http://localhost:{port}/")
     print("=" * 50)
     
     # Ensure we're in the project root directory

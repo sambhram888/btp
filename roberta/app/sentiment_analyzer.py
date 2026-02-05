@@ -36,12 +36,14 @@ class SentimentAnalyzer:
     3. Historical data storage and aggregation
     """
     
-    def __init__(self, model_name: str = "cardiffnlp/twitter-roberta-base-sentiment-latest"):
+    def __init__(self, model_name: str = "j-hartmann/emotion-english-distilroberta-base"):
         """
         Initialize the sentiment analyzer with a pre-trained RoBERTa model.
         
         Args:
             model_name: Hugging Face model identifier for RoBERTa sentiment model
+                        Default is now an emotion detection model supporting:
+                        anger, disgust, fear, joy, neutral, sadness, surprise
         """
         self.model_name = model_name
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -77,8 +79,9 @@ class SentimentAnalyzer:
         
         # Last resort: try to download models (will likely fail due to SSL)
         model_candidates = [
-            self.model_name,  # Original model
-            "cardiffnlp/twitter-roberta-base-sentiment-latest",  # Alternative RoBERTa
+            self.model_name,  # Target emotion model
+            "j-hartmann/emotion-english-distilroberta-base", # Explicit fallback
+            "cardiffnlp/twitter-roberta-base-sentiment-latest",  # Original model fallback
             "distilbert-base-uncased-finetuned-sst-2-english",  # Smaller DistilBERT
         ]
         
@@ -232,7 +235,7 @@ class SentimentAnalyzer:
             # Try to use any cached sentiment analysis model
             self.classifier = pipeline(
                 "sentiment-analysis",
-                local_files_only=True,
+                model=self.model_name,
                 top_k=None  # This replaces return_all_scores=True
             )
             
@@ -550,14 +553,12 @@ class SentimentAnalyzer:
             raise
     
     def _normalize_sentiment_label(self, label: str) -> str:
-        """Normalize sentiment labels to standard format."""
-        label_lower = label.lower()
-        if 'positive' in label_lower or 'pos' in label_lower:
-            return 'positive'
-        elif 'negative' in label_lower or 'neg' in label_lower:
-            return 'negative'
-        else:
-            return 'neutral'
+        """
+        Normalize sentiment labels.
+        For the emotion model, we keep the specific emotion label.
+        For legacy compatibility, we might need mapping elsewhere, but here we store the truth.
+        """
+        return label.lower()
     
     def get_statistics(self) -> Dict[str, Any]:
         """Get overall statistics about stored sentiment data."""
@@ -632,9 +633,9 @@ class SentimentAnalyzer:
                     SELECT 
                         product,
                         COUNT(*) as total_reviews,
-                        SUM(CASE WHEN sentiment_label LIKE '%positive%' OR sentiment_label LIKE '%LABEL_2%' THEN 1 ELSE 0 END) as positive_count,
-                        SUM(CASE WHEN sentiment_label LIKE '%negative%' OR sentiment_label LIKE '%LABEL_0%' THEN 1 ELSE 0 END) as negative_count,
-                        SUM(CASE WHEN sentiment_label LIKE '%neutral%' OR sentiment_label LIKE '%LABEL_1%' THEN 1 ELSE 0 END) as neutral_count,
+                        SUM(CASE WHEN sentiment_label IN ('joy', 'positive', 'label_2') THEN 1 ELSE 0 END) as positive_count,
+                        SUM(CASE WHEN sentiment_label IN ('anger', 'disgust', 'fear', 'sadness', 'negative', 'label_0') THEN 1 ELSE 0 END) as negative_count,
+                        SUM(CASE WHEN sentiment_label IN ('neutral', 'surprise', 'label_1') THEN 1 ELSE 0 END) as neutral_count,
                         AVG(confidence_score) as avg_confidence,
                         MIN(timestamp) as first_review,
                         MAX(timestamp) as last_review
